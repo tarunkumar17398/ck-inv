@@ -75,29 +75,44 @@ Deno.serve(async (req) => {
     // Create admin client for all operations
     const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey);
 
-    // Fetch all data using service role (bypasses RLS for backup)
-    const [itemsRes, categoriesRes, countersRes, subcategoriesRes, piecesRes] = await Promise.all([
-      supabaseAdmin.from('items').select('*'),
-      supabaseAdmin.from('categories').select('*'),
-      supabaseAdmin.from('item_code_counters').select('*'),
-      supabaseAdmin.from('subcategories').select('*'),
-      supabaseAdmin.from('item_pieces').select('*'),
-    ]);
+    // Fetch every row in stable, 1,000-row pages using service role (bypasses RLS).
+    const fetchAll = async (table: string) => {
+      const allRows: Record<string, unknown>[] = [];
+      const pageSize = 1000;
 
-    if (itemsRes.error) throw itemsRes.error;
-    if (categoriesRes.error) throw categoriesRes.error;
-    if (countersRes.error) throw countersRes.error;
-    if (subcategoriesRes.error) throw subcategoriesRes.error;
-    if (piecesRes.error) throw piecesRes.error;
+      for (let from = 0; ; from += pageSize) {
+        const { data, error } = await supabaseAdmin
+          .from(table)
+          .select('*')
+          .order('id')
+          .range(from, from + pageSize - 1);
+
+        if (error) throw error;
+
+        const rows = data || [];
+        allRows.push(...rows);
+        if (rows.length < pageSize) break;
+      }
+
+      return allRows;
+    };
+
+    const [items, categories, counters, subcategories, pieces] = await Promise.all([
+      fetchAll('items'),
+      fetchAll('categories'),
+      fetchAll('item_code_counters'),
+      fetchAll('subcategories'),
+      fetchAll('item_pieces'),
+    ]);
 
     const backupData = {
       timestamp: new Date().toISOString(),
       created_by: userEmail,
-      items: itemsRes.data,
-      categories: categoriesRes.data,
-      item_code_counters: countersRes.data,
-      subcategories: subcategoriesRes.data,
-      item_pieces: piecesRes.data,
+      items,
+      categories,
+      item_code_counters: counters,
+      subcategories,
+      item_pieces: pieces,
     };
 
     const fileName = `backup-${new Date().toISOString().split('T')[0]}.json`;
