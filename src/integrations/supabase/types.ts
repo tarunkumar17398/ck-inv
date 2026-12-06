@@ -20,6 +20,7 @@ export type Database = {
           id: string
           pin_hash: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           id?: string
@@ -39,6 +40,7 @@ export type Database = {
           name: string
           prefix: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           id?: string
@@ -75,11 +77,12 @@ export type Database = {
           gst_percentage: number | null
           gst_rate: number
           id: string
-          items: Json
+          items: NonNullable<Json>
           store_snapshot: Json | null
           subtotal: number
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           customer_name?: string | null
@@ -101,7 +104,7 @@ export type Database = {
           gst_percentage?: number | null
           gst_rate?: number
           id?: string
-          items?: Json
+          items?: NonNullable<Json>
           store_snapshot?: Json | null
           subtotal?: number
           updated_at?: string
@@ -127,7 +130,7 @@ export type Database = {
           gst_percentage?: number | null
           gst_rate?: number
           id?: string
-          items?: Json
+          items?: NonNullable<Json>
           store_snapshot?: Json | null
           subtotal?: number
           updated_at?: string
@@ -144,6 +147,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           access_token: string
           created_at?: string
@@ -172,6 +176,7 @@ export type Database = {
           current_number: number
           id: string
         }
+        ComputedFields: never
         Insert: {
           category_id: string
           created_at?: string | null
@@ -209,6 +214,7 @@ export type Database = {
           status: string
           subcategory_id: string
         }
+        ComputedFields: never
         Insert: {
           cost_price?: number | null
           created_at?: string
@@ -266,6 +272,7 @@ export type Database = {
           weight: string | null
           woo_product_id: number | null
         }
+        ComputedFields: never
         Insert: {
           category_id: string
           color_code?: string | null
@@ -325,21 +332,22 @@ export type Database = {
           created_at: string
           id: string
           name: string
-          settings: Json
+          settings: NonNullable<Json>
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
           name: string
-          settings?: Json
+          settings?: NonNullable<Json>
           updated_at?: string
         }
         Update: {
           created_at?: string
           id?: string
           name?: string
-          settings?: Json
+          settings?: NonNullable<Json>
           updated_at?: string
         }
         Relationships: []
@@ -353,6 +361,7 @@ export type Database = {
           store_phone: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           id?: string
           store_address?: string
@@ -381,6 +390,7 @@ export type Database = {
           image_url: string | null
           subcategory_name: string
         }
+        ComputedFields: never
         Insert: {
           category_id: string
           created_at?: string
@@ -418,6 +428,7 @@ export type Database = {
           sort_order: number
           subcategory_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -451,6 +462,7 @@ export type Database = {
           role: Database["public"]["Enums"]["app_role"]
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
