@@ -10,6 +10,7 @@ import { ArrowLeft, Plus, Edit, Trash2, AlertTriangle, Search, Download, Filter,
 import { useToast } from "@/hooks/use-toast";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { buildSubcategoryPriceChanges } from "@/lib/subcategoryPriceUpdates";
 
 interface SubcategoryImage {
   id: string;
@@ -375,6 +376,11 @@ const SubcategoryManagement = () => {
   };
 
   const openPriceDialog = () => {
+    if (subcategories.length === 0) {
+      toast({ title: "Still loading", description: "Subcategories are still loading. Please try again." });
+      return;
+    }
+
     const initial: Record<string, string> = {};
     subcategories.forEach((s) => {
       initial[s.id] = s.default_price != null ? String(s.default_price) : "";
@@ -384,33 +390,25 @@ const SubcategoryManagement = () => {
   };
 
   const handleSavePrices = async () => {
+    const changes = buildSubcategoryPriceChanges(subcategories, priceUpdates);
+    if (changes.length === 0) {
+      toast({ title: "No changes", description: "No prices were changed" });
+      return;
+    }
+
+    if (!window.confirm(`Update price for ${changes.length} subcategories?`)) return;
+
     setSavingPrices(true);
     let updatedCount = 0;
 
-    for (const subcat of subcategories) {
-      const newPriceStr = priceUpdates[subcat.id];
-      const newPrice = newPriceStr ? parseFloat(newPriceStr) : null;
-      const oldPrice = subcat.default_price ?? null;
-      if (newPrice === oldPrice) continue;
-      if (newPriceStr === "" && oldPrice === null) continue;
-
+    for (const change of changes) {
       const { error: subError } = await supabase
         .from("subcategories")
-        .update({ default_price: newPrice })
-        .eq("id", subcat.id);
+        .update({ default_price: change.price })
+        .eq("id", change.id);
 
       if (subError) {
-        toast({ title: "Error updating price", description: `${subcat.subcategory_name}: ${subError.message}`, variant: "destructive" });
-        continue;
-      }
-
-      const { error: piecesError } = await supabase
-        .from("item_pieces")
-        .update({ cost_price: newPrice })
-        .eq("subcategory_id", subcat.id);
-
-      if (piecesError) {
-        toast({ title: "Error updating pieces", description: `${subcat.subcategory_name}: ${piecesError.message}`, variant: "destructive" });
+        toast({ title: "Error updating price", description: `${change.subcategoryName}: ${subError.message}`, variant: "destructive" });
         continue;
       }
 
@@ -593,7 +591,7 @@ const SubcategoryManagement = () => {
                         <Input
                           type="number"
                           min="0"
-                          placeholder="Enter price"
+                          placeholder="Blank = keep current"
                           value={priceUpdates[s.id] || ""}
                           onChange={(e) =>
                             setPriceUpdates((prev) => ({ ...prev, [s.id]: e.target.value }))
