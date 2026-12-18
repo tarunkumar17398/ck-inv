@@ -126,19 +126,27 @@ const StockAnalysis = () => {
 
   const loadPanchalohaStats = async () => {
     try {
-      // Get all Panchaloha pieces
-      const { data: pieces, error } = await supabase
-        .from("item_pieces")
-        .select("status, cost_price");
+      const pieces: { status: string; cost_price: number | null }[] = [];
+      let from = 0;
+      const batchSize = 1000;
 
-      if (error) {
-        console.error("Error loading Panchaloha stats:", error);
-        return;
-      }
+      while (true) {
+        const { data, error } = await supabase
+          .from("item_pieces")
+          .select("status, cost_price")
+          .order("id")
+          .range(from, from + batchSize - 1);
 
-      if (!pieces) {
-        setPanchalohaStats(null);
-        return;
+        if (error) {
+          console.error("Error loading Panchaloha stats:", error);
+          return;
+        }
+
+        if (!data || data.length === 0) break;
+
+        pieces.push(...data);
+        if (data.length < batchSize) break;
+        from += batchSize;
       }
 
       const available = pieces.filter(p => p.status === "available");
