@@ -23,6 +23,16 @@ import { useToast } from "@/hooks/use-toast";
 import { applyManualPrice, calculateRevisedPrice, DEFAULT_RATE_REVISION_SETTINGS, type RateRevisionSettings } from "@/lib/rateRevision";
 import { sortByPriceOrItemCode, type ItemSortOption } from "@/lib/itemSorting";
 import { formatPriceLabel } from "@/lib/utils";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  calculateNewRatePerKg,
+  getNewRateDifferencePercent,
+  getNewRatePresetBounds,
+  getNewRateTone,
+  matchesNewRateRange,
+  type NewRatePreset,
+  type NewRateTone,
+} from "@/lib/rateRevisionDisplay";
 
 interface Category {
   id: string;
@@ -45,6 +55,42 @@ interface InventoryItem {
 type FilterMode = "To revise" | "Skipped" | "All";
 const SETTINGS_KEY = "ck-rate-revision-settings";
 const PAGE_SIZE = 1000;
+const RATE_FILTER_KEY = "ck-rate-revision-new-rate-filter";
+
+interface RateFilter {
+  min: string;
+  max: string;
+  preset: NewRatePreset | null;
+}
+
+const EMPTY_RATE_FILTER: RateFilter = { min: "", max: "", preset: null };
+const PRESET_LABELS: Record<NewRatePreset, string> = { all: "All", below: "Below target", "on-target": "On target (±2%)", above: "Above target" };
+const TONE_CLASSES: Record<NewRateTone, string> = {
+  "on-target": "text-green-600 dark:text-green-400",
+  "below-target": "text-amber-600 dark:text-amber-400",
+  "above-target": "text-red-600 dark:text-red-400",
+  neutral: "",
+};
+
+function readRateFilter(): RateFilter {
+  try {
+    const saved = localStorage.getItem(RATE_FILTER_KEY);
+    if (!saved) return EMPTY_RATE_FILTER;
+    const parsed = JSON.parse(saved) as Partial<RateFilter>;
+    const presets: NewRatePreset[] = ["all", "below", "on-target", "above"];
+    return {
+      min: typeof parsed.min === "string" ? parsed.min.replace(/\D/g, "") : "",
+      max: typeof parsed.max === "string" ? parsed.max.replace(/\D/g, "") : "",
+      preset: presets.includes(parsed.preset as NewRatePreset) ? parsed.preset as NewRatePreset : null,
+    };
+  } catch {
+    return EMPTY_RATE_FILTER;
+  }
+}
+
+function parseBound(value: string): number | null {
+  return value === "" ? null : Number(value);
+}
 
 function readSettings(): RateRevisionSettings {
   try {
@@ -85,6 +131,7 @@ const RateRevision = () => {
   const [overrideWarnings, setOverrideWarnings] = useState<Record<string, string>>({});
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
+  const [rateFilter, setRateFilter] = useState<RateFilter>(readRateFilter);
   const [filter, setFilter] = useState<FilterMode>("To revise");
   const [sort, setSort] = useState<ItemSortOption>("price-desc");
   const [loading, setLoading] = useState(false);
@@ -114,6 +161,10 @@ const RateRevision = () => {
   useEffect(() => {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   }, [settings]);
+
+  useEffect(() => {
+    localStorage.setItem(RATE_FILTER_KEY, JSON.stringify(rateFilter));
+  }, [rateFilter]);
 
   useEffect(() => {
     if (!categoryId) return;
@@ -158,8 +209,25 @@ const RateRevision = () => {
     const result = warning
       ? { ...calc, newPrice: null, note: warning, skipReason: warning }
       : applyManualPrice(calc, item.price, committedManualPrices[item.id] || "");
-    return { item, calc, result, warning };
+    const newRate = calculateNewRatePerKg(result.newPrice, result.weightKg);
+    return { item, calc, result, warning, newRate };
   }), [items, settings, committedManualPrices, overrideWarnings]);
+
+  const targetRate = Math.round(settings.ratePerKg * settings.markup);
+  // A chosen chip follows the target if rate or markup changes later.
+  const activeBounds = rateFilter.preset && rateFilter.preset !== "all"
+    ? getNewRatePresetBounds(rateFilter.preset, targetRate)
+    : { min: parseBound(rateFilter.min), max: parseBound(rateFilter.max) };
+  const rateFilterActive = activeBounds.min !== null || activeBounds.max !== null;
+  const shownMin = rateFilter.preset && rateFilter.preset !== "all" ? (activeBounds.min === null ? "" : String(activeBounds.min)) : rateFilter.min;
+  const shownMax = rateFilter.preset && rateFilter.preset !== "all" ? (activeBounds.max === null ? "" : String(activeBounds.max)) : rateFilter.max;
+
+  // Live rate shows the typed draft immediately; filtering and sorting use the committed value so rows don't jump while typing.
+  const displayRateFor = (itemId: string, committedRate: number | null, weightKg: number | null) => {
+    const draft = overrides[itemId];
+    if (draft !== undefined && draft !== "") return calculateNewRatePerKg(Number(draft), weightKg);
+    return committedRate;
+  };
 
   const readyRows = rows.filter(({ result }) => result.newPrice !== null);
   const skippedRows = rows.filter(({ result }) => result.newPrice === null);
@@ -176,11 +244,25 @@ const RateRevision = () => {
   const cappedCount = rows.filter(({ result }) => result.capped).length;
   const applicableSelectedCount = readyRows.filter(({ item }) => selectedIds.has(item.id)).length;
   const query = search.trim().toLowerCase();
-  const visibleRows = sortByPriceOrItemCode(rows.filter(({ item, calc }) => {
+  const visibleRows = sortByPriceOrItemCode(rows.filter(({ item, calc, newRate }) => {
     const matchesMode = filter === "All" || (filter === "To revise" ? calc.newPrice !== null : calc.newPrice === null);
     const matchesSearch = !query || item.item_code.toLowerCase().includes(query) || item.item_name.toLowerCase().includes(query) || (item.particulars || "").toLowerCase().includes(query);
-    return matchesMode && matchesSearch;
-  }), sort, ({ item }) => ({ item_code: item.item_code, price: item.price }));
+    const matchesRate = matchesNewRateRange(newRate, activeBounds.min, activeBounds.max);
+    return matchesMode && matchesSearch && matchesRate;
+  }), sort, ({ item, newRate }) => ({ item_code: item.item_code, price: item.price, newRate }));
+
+  const setRateBound = (key: "min" | "max", value: string) => {
+    // Typing a custom value turns the chip off and keeps the other bound as shown.
+    setRateFilter({ min: shownMin, max: shownMax, preset: null, [key]: value.replace(/\D/g, "") });
+  };
+  const applyPreset = (preset: NewRatePreset) => {
+    setRateFilter(preset === "all" ? EMPTY_RATE_FILTER : { min: "", max: "", preset });
+  };
+  const clearAllFilters = () => {
+    setRateFilter(EMPTY_RATE_FILTER);
+    setSearch("");
+  };
+  const currentPreset: NewRatePreset | null = rateFilter.preset ?? (rateFilterActive ? null : "all");
 
   const changeNumber = (key: Exclude<keyof RateRevisionSettings, "roundTo">, value: string) => {
     setSettings((current) => ({ ...current, [key]: value === "" ? 0 : Number(value) }));
@@ -250,14 +332,16 @@ const RateRevision = () => {
   };
 
   const downloadCsv = () => {
-    const header = ["Item Code", "Particulars", "Weight (kg)", "Old Price", "Old ₹/kg", "New Price", "Price Code", "Note"];
-    const contents = [header, ...rows.map(({ item, result }) => [
+    const header = ["Item Code", "Particulars", "Weight (kg)", "Old Price", "Old ₹/kg", "New Price", "New ₹/kg", "Target ₹/kg", "Price Code", "Note"];
+    const contents = [header, ...rows.map(({ item, result, newRate }) => [
       item.item_code,
       item.particulars || item.item_name,
       result.weightKg?.toFixed(3) ?? "",
       item.price ?? "",
       result.currentPerKg?.toFixed(2) ?? "",
       result.newPrice ?? "",
+      newRate ?? "",
+      targetRate,
       result.newPrice === null ? "" : formatPriceLabel(result.newPrice),
       result.note,
     ])].map((row) => row.map((cell) => csvCell(cell)).join(",")).join("\r\n");
@@ -397,23 +481,32 @@ const RateRevision = () => {
 
         <div className="flex flex-wrap items-center gap-2">
           {(["To revise", "Skipped", "All"] as const).map((mode) => <Button key={mode} variant={filter === mode ? "default" : "outline"} onClick={() => setFilter(mode)}>{mode}</Button>)}
-          <Select value={sort} onValueChange={(value) => setSort(value as ItemSortOption)}><SelectTrigger className="w-full sm:w-52" aria-label="Sort inventory"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="price-desc">Price: high to low</SelectItem><SelectItem value="price-asc">Price: low to high</SelectItem><SelectItem value="item-code">Item code</SelectItem></SelectContent></Select>
+          <Select value={sort} onValueChange={(value) => setSort(value as ItemSortOption)}><SelectTrigger className="w-full sm:w-52" aria-label="Sort inventory"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="price-desc">Price: high to low</SelectItem><SelectItem value="price-asc">Price: low to high</SelectItem><SelectItem value="item-code">Item code</SelectItem><SelectItem value="new-rate-desc">New ₹/kg: high to low</SelectItem><SelectItem value="new-rate-asc">New ₹/kg: low to high</SelectItem></SelectContent></Select>
           <Input className="w-full sm:ml-auto sm:w-72" placeholder="Search code or name" aria-label="Search code or name" value={search} onChange={(event) => setSearch(event.target.value)} />
           <Button variant="outline" onClick={downloadCsv}><Download className="mr-2 h-4 w-4" />Preview CSV</Button>
           <Button variant="outline" disabled={undoLoading} onClick={() => setUndoConfirmOpen(true)}><RotateCcw className="mr-2 h-4 w-4" />Undo last</Button>
           <Button disabled={!applicableSelectedCount || !!progress} onClick={() => setConfirmOpen(true)}><IndianRupee className="mr-2 h-4 w-4" />Apply {applicableSelectedCount} prices</Button>
         </div>
+        <div className="flex flex-wrap items-center gap-2" aria-label="New rate per kg filter">
+          <span className="text-sm font-medium">New ₹/kg</span>
+          <Input className="w-28" type="text" inputMode="numeric" placeholder="Min" aria-label="Minimum new rate per kg" value={shownMin} onChange={(event) => setRateBound("min", event.target.value)} />
+          <span className="text-muted-foreground">–</span>
+          <Input className="w-28" type="text" inputMode="numeric" placeholder="Max" aria-label="Maximum new rate per kg" value={shownMax} onChange={(event) => setRateBound("max", event.target.value)} />
+          {(["all", "below", "on-target", "above"] as const).map((preset) => <Button key={preset} size="sm" variant={currentPreset === preset ? "default" : "outline"} onClick={() => applyPreset(preset)}>{PRESET_LABELS[preset]}</Button>)}
+          <span className="text-sm text-muted-foreground">Target: {currency(targetRate)}/kg</span>
+        </div>
+        {(rateFilterActive || query) && <p className="text-sm text-muted-foreground">Showing {visibleRows.length.toLocaleString()} of {rows.length.toLocaleString()} items · <button type="button" className="text-primary underline-offset-4 hover:underline" onClick={clearAllFilters}>Clear filter</button></p>}
         {progress && <div className="space-y-2" role="status"><div className="flex justify-between text-sm"><span>Saving revised prices</span><span>{progress.done} / {progress.total}</span></div><Progress value={progress.total ? (progress.done / progress.total) * 100 : 0} /></div>}
 
         <div className="overflow-hidden rounded-md border bg-card">
           <div className="max-h-[68vh] overflow-auto">
-            <table className="w-full min-w-[1100px] text-sm">
+            <table className="w-full min-w-[1200px] text-sm">
               <thead className="sticky top-0 z-10 bg-muted"><tr className="border-b text-left">
                 <th className="w-10 px-3 py-3"><Checkbox aria-label="Select all visible items" checked={visibleRows.length > 0 && visibleRows.filter(({ result }) => result.newPrice !== null).every(({ item }) => selectedIds.has(item.id))} onCheckedChange={(checked) => selectVisible(checked === true)} /></th>
-                <th className="px-3 py-3">Code</th><th className="px-3 py-3">Particulars</th><th className="px-3 py-3">Weight (kg)</th><th className="px-3 py-3">Old price</th><th className="px-3 py-3">Old ₹/kg</th><th className="px-3 py-3">New price</th><th className="px-3 py-3">Price code</th><th className="px-3 py-3">Note</th>
+                <th className="px-3 py-3">Code</th><th className="px-3 py-3">Particulars</th><th className="px-3 py-3">Weight (kg)</th><th className="px-3 py-3">Old price</th><th className="px-3 py-3">Old ₹/kg</th><th className="px-3 py-3">New price</th><th className="px-3 py-3">New ₹/kg</th><th className="px-3 py-3">Price code</th><th className="px-3 py-3">Note</th>
               </tr></thead>
               <tbody>
-                {loading ? <tr><td className="px-4 py-12 text-center text-muted-foreground" colSpan={9}>Loading stock…</td></tr> : visibleRows.map(({ item, calc, result, warning }) => <tr key={item.id} className="border-b last:border-0">
+                {loading ? <tr><td className="px-4 py-12 text-center text-muted-foreground" colSpan={10}>Loading stock…</td></tr> : visibleRows.map(({ item, calc, result, warning, newRate }) => <tr key={item.id} className="border-b last:border-0">
                   <td className="px-3 py-2"><Checkbox aria-label={`Select ${item.item_code}`} checked={selectedIds.has(item.id)} disabled={result.newPrice === null} onCheckedChange={(checked) => toggleItem(item.id, checked === true)} /></td>
                   <td className="whitespace-nowrap px-3 py-2 font-medium">{item.item_code}</td>
                   <td className="max-w-64 px-3 py-2"><div className="truncate" title={item.particulars || item.item_name}>{item.particulars || item.item_name}</div></td>
@@ -421,10 +514,19 @@ const RateRevision = () => {
                   <td className="whitespace-nowrap px-3 py-2">{item.price === null ? "—" : currency(item.price)}</td>
                   <td className="whitespace-nowrap px-3 py-2">{result.currentPerKg === null ? "—" : currency(result.currentPerKg)}</td>
                   <td className="w-36 px-3 py-2"><Input aria-label={`New price for ${item.item_code}`} type="text" inputMode="numeric" value={overrides[item.id] ?? committedManualPrices[item.id] ?? ""} placeholder={calc.newPrice === null ? "—" : String(calc.newPrice)} onChange={(event) => setOverrides((current) => ({ ...current, [item.id]: event.target.value.replace(/\D/g, "") }))} onBlur={(event) => commitManualPrice(item, event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); commitManualPrice(item, event.currentTarget.value); event.currentTarget.blur(); } }} /></td>
+                  {(() => {
+                    const liveRate = displayRateFor(item.id, newRate, result.weightKg);
+                    if (liveRate === null) return <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">—</td>;
+                    const diff = getNewRateDifferencePercent(liveRate, targetRate);
+                    return <td className={`whitespace-nowrap px-3 py-2 font-medium ${TONE_CLASSES[getNewRateTone(liveRate, targetRate)]}`}>
+                      <Tooltip><TooltipTrigger asChild><span className="cursor-default">{currency(liveRate)}</span></TooltipTrigger>
+                        <TooltipContent>Target {currency(targetRate)}/kg · Diff {diff === null ? "—" : `${diff >= 0 ? "+" : ""}${diff.toFixed(1)}%`}</TooltipContent></Tooltip>
+                    </td>;
+                  })()}
                   <td className="whitespace-nowrap px-3 py-2 font-mono">{result.newPrice === null ? "—" : formatPriceLabel(result.newPrice)}</td>
                   <td className={`whitespace-nowrap px-3 py-2 ${warning ? "text-destructive" : "text-muted-foreground"}`}>{warning || result.note}</td>
                 </tr>)}
-                {!loading && visibleRows.length === 0 && <tr><td className="px-4 py-12 text-center text-muted-foreground" colSpan={9}>No items match this view.</td></tr>}
+                {!loading && visibleRows.length === 0 && <tr><td className="px-4 py-12 text-center text-muted-foreground" colSpan={10}>No items match this view.</td></tr>}
               </tbody>
             </table>
           </div>
