@@ -5,6 +5,12 @@ import {
   DEFAULT_RATE_REVISION_SETTINGS,
 } from "../src/lib/rateRevision.ts";
 import { sortByPriceOrItemCode } from "../src/lib/itemSorting.ts";
+import {
+  calculateNewRatePerKg,
+  getNewRatePresetBounds,
+  getNewRateTone,
+  matchesNewRateRange,
+} from "../src/lib/rateRevisionDisplay.ts";
 
 describe("calculateRevisedPrice", () => {
   test("recognizes legacy decimal kilograms from a plausible current price", () => {
@@ -98,5 +104,52 @@ describe("sortByPriceOrItemCode", () => {
 
   test("sorts by item code", () => {
     expect(sortByPriceOrItemCode(items, "item-code", fields).map((item) => item.id)).toEqual(["a", "c", "b", "d"]);
+  });
+
+  test("sorts by new rate high to low and keeps missing rates last", () => {
+    const withRates = [
+      { id: "b", item_code: "B-2", price: 100, newRate: 2500 },
+      { id: "c", item_code: "A-3", price: 300, newRate: 4050 },
+      { id: "a", item_code: "A-1", price: 100, newRate: 2500 },
+      { id: "d", item_code: "D-4", price: null, newRate: null },
+    ];
+    expect(sortByPriceOrItemCode(withRates, "new-rate-desc", (item) => item).map((item) => item.id)).toEqual(["c", "a", "b", "d"]);
+  });
+
+  test("sorts by new rate low to high", () => {
+    const withRates = [
+      { id: "b", item_code: "B-2", price: 100, newRate: 2500 },
+      { id: "c", item_code: "A-3", price: 300, newRate: 4050 },
+      { id: "a", item_code: "A-1", price: 100, newRate: 2500 },
+    ];
+    expect(sortByPriceOrItemCode(withRates, "new-rate-asc", (item) => item).map((item) => item.id)).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("rate revision display", () => {
+  test("rounds new price per kilogram to the nearest rupee", () => {
+    expect(calculateNewRatePerKg(14000, 5.2)).toBe(2692);
+  });
+
+  test("shows no new rate for missing price or non-positive weight", () => {
+    expect(calculateNewRatePerKg(14000, null)).toBeNull();
+    expect(calculateNewRatePerKg(14000, 0)).toBeNull();
+  });
+
+  test("classifies values against the target tolerance", () => {
+    expect(getNewRateTone(4050, 4050)).toBe("on-target");
+    expect(getNewRateTone(3969, 4050)).toBe("on-target");
+    expect(getNewRateTone(3900, 4050)).toBe("below-target");
+    expect(getNewRateTone(4253, 4050)).toBe("above-target");
+    expect(getNewRateTone(4150, 4050)).toBe("neutral");
+  });
+
+  test("provides non-overlapping target chips and filters missing rates only when bounded", () => {
+    expect(getNewRatePresetBounds("below", 4050)).toEqual({ min: null, max: 3968 });
+    expect(getNewRatePresetBounds("on-target", 4050)).toEqual({ min: 3969, max: 4131 });
+    expect(getNewRatePresetBounds("above", 4050)).toEqual({ min: 4132, max: null });
+    expect(matchesNewRateRange(null, null, null)).toBe(true);
+    expect(matchesNewRateRange(null, 4000, null)).toBe(false);
+    expect(matchesNewRateRange(4050, 4000, 4100)).toBe(true);
   });
 });
