@@ -19,7 +19,22 @@ import {
 } from "@/components/ui/alert-dialog";
 import { useToast } from "@/hooks/use-toast";
 import { sortByPriceOrItemCode, type ItemSortOption } from "@/lib/itemSorting";
-import { formatPriceLabel, formatSizeWithInches } from "@/lib/utils";
+import { formatPriceLabel, formatSizeWithInches, formatWeightLabel } from "@/lib/utils";
+import { buildRateStickerLabels, setCardType, summarizeRateStickerLabels, type RateStickerLabel, type StickerCardType } from "@/lib/rateStickerLayout";
+import bwipjs from "bwip-js";
+import type { RenderOptions } from "bwip-js";
+
+const bwipjsLib = bwipjs as typeof bwipjs & { toSVG: (opts: RenderOptions) => string };
+
+function barcodeSvgFor(code: string): string {
+  try {
+    // Same settings as the Barcode Printer, so a full card matches the original.
+    return bwipjsLib.toSVG({ bcid: "code128", text: code, height: 12, includetext: true, textxalign: "center", textsize: 10 });
+  } catch (error) {
+    console.error("Barcode generation error:", error);
+    return "";
+  }
+}
 
 interface Category { id: string; name: string; prefix: string }
 interface StickerItem {
@@ -29,11 +44,11 @@ interface StickerItem {
   particulars: string | null;
   price: number | null;
   size: string | null;
+  weight: string | null;
   category_id: string;
   price_revised_at: string | null;
   rate_label_printed_at: string | null;
 }
-interface RateLabel { left: StickerItem; right: StickerItem | null }
 type PrintMode = "pending" | "all";
 const PAGE_SIZE = 1000;
 
@@ -48,6 +63,8 @@ const RateStickerPrint = () => {
   const [sort, setSort] = useState<ItemSortOption>("price-desc");
   const [cutLine, setCutLine] = useState(true);
   const [printBatch, setPrintBatch] = useState<StickerItem[]>([]);
+  const [fullCardIds, setFullCardIds] = useState<Set<string>>(new Set());
+  const [printFullIds, setPrintFullIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [markConfirmOpen, setMarkConfirmOpen] = useState(false);
   const [marking, setMarking] = useState(false);
@@ -76,7 +93,7 @@ const RateStickerPrint = () => {
       let page = 0;
       while (true) {
         const { data, error } = await supabase.from("items")
-          .select("id, item_code, item_name, particulars, price, size, category_id, price_revised_at, rate_label_printed_at")
+          .select("id, item_code, item_name, particulars, price, size, weight, category_id, price_revised_at, rate_label_printed_at")
           .eq("category_id", categoryId).eq("status", "in_stock").order("item_code")
           .range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
         if (error) {
@@ -91,6 +108,7 @@ const RateStickerPrint = () => {
       if (alive) {
         setItems(all);
         setSelectedIds(new Set());
+        setFullCardIds(new Set());
         setPrintBatch([]);
         setLoading(false);
       }
@@ -114,13 +132,29 @@ const RateStickerPrint = () => {
   }, [availableItems, search]);
   const sortedFilteredItems = useMemo(() => sortByPriceOrItemCode(filteredItems, sort, (item) => ({ item_code: item.item_code, price: item.price })), [filteredItems, sort]);
   const selectedItems = useMemo(() => availableItems.filter((item) => selectedIds.has(item.id)).sort((a, b) => a.item_code.localeCompare(b.item_code)), [availableItems, selectedIds]);
-  const labels: RateLabel[] = useMemo(() => {
-    const result: RateLabel[] = [];
-    for (let index = 0; index < printBatch.length; index += 2) {
-      result.push({ left: printBatch[index]!, right: printBatch[index + 1] || null });
+  const labels: RateStickerLabel<StickerItem>[] = useMemo(() => buildRateStickerLabels(printBatch, printFullIds), [printBatch, printFullIds]);
+  const labelSummary = summarizeRateStickerLabels(labels);
+  const barcodeSvgs = useMemo(() => {
+    const map = new Map<string, string>();
+    labels.forEach((label) => { if (label.kind === "full") map.set(label.item.id, barcodeSvgFor(label.item.item_code)); });
+    return map;
+  }, [labels]);
+  const previewLabels = useMemo(() => {
+    const pairs = labels.filter((label) => label.kind === "pair").slice(0, 4);
+    const fulls = labels.filter((label) => label.kind === "full").slice(0, 4);
+    return [...pairs, ...fulls];
+  }, [labels]);
+  const selectedFullCount = [...selectedIds].filter((id) => fullCardIds.has(id)).length;
+
+  const setTypeForSelected = (type: StickerCardType) => {
+    if (!selectedIds.size) {
+      toast({ title: "Select items first", description: "Tick the items you want to change, then choose the card type." });
+      return;
     }
-    return result;
-  }, [printBatch]);
+    setFullCardIds((current) => setCardType(current, selectedIds, type));
+  };
+  const setTypeForAllInList = (type: StickerCardType) => setFullCardIds((current) => setCardType(current, filteredItems.map((item) => item.id), type));
+  const toggleCardType = (id: string) => setFullCardIds((current) => setCardType(current, [id], current.has(id) ? "front" : "full"));
 
   const toggleItem = (id: string, checked: boolean) => setSelectedIds((current) => {
     const next = new Set(current);
@@ -143,6 +177,7 @@ const RateStickerPrint = () => {
       toast({ title: "Select items first", description: "Choose at least one in-stock item to make rate stickers." });
       return;
     }
+    setPrintFullIds(new Set(fullCardIds));
     setPrintBatch(selectedItems);
   };
 
@@ -172,6 +207,20 @@ const RateStickerPrint = () => {
     });
   };
 
+  const renderLabel = (label: RateStickerLabel<StickerItem>) => {
+    if (label.kind === "pair") {
+      return <>{renderHalf(label.left, "left")}{renderHalf(label.right, "right")}{cutLine && <span className="rate-label-cut" aria-hidden="true" />}</>;
+    }
+    const { item } = label;
+    return <>
+      {renderHalf(item, "left")}
+      <div className="rate-label-barcode" dangerouslySetInnerHTML={{ __html: barcodeSvgs.get(item.id) || "" }} />
+      <span className="rate-label-weight">{item.weight ? formatWeightLabel(parseFloat(item.weight)) : ""}</span>
+    </>;
+  };
+  const labelKey = (label: RateStickerLabel<StickerItem>, index: number) =>
+    label.kind === "pair" ? `pair-${label.left.id}-${label.right?.id || "blank"}-${index}` : `full-${label.item.id}`;
+
   const renderHalf = (item: StickerItem | null, side: "left" | "right") => (
     <div className={`rate-label-half rate-label-${side}`}>
       {item && <>
@@ -188,7 +237,7 @@ const RateStickerPrint = () => {
     <div className="min-h-screen bg-background">
       <header className="sticky top-0 z-30 border-b bg-card print:hidden">
         <div className="container mx-auto flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div className="flex items-center gap-3"><Link to="/dashboard"><Button variant="outline" size="icon" aria-label="Back to dashboard"><ArrowLeft className="h-4 w-4" /></Button></Link><div><h1 className="text-xl font-semibold">Rate Stickers</h1><p className="text-sm text-muted-foreground">Two replacement price labels per print</p></div></div>
+          <div className="flex items-center gap-3"><Link to="/dashboard"><Button variant="outline" size="icon" aria-label="Back to dashboard"><ArrowLeft className="h-4 w-4" /></Button></Link><div><h1 className="text-xl font-semibold">Rate Stickers</h1><p className="text-sm text-muted-foreground">Front-only labels (two per print) or full new cards with barcode</p></div></div>
           <Link to="/rate-revision"><Button variant="outline"><Tags className="mr-2 h-4 w-4" />Rate Revision</Button></Link>
         </div>
       </header>
@@ -207,32 +256,40 @@ const RateStickerPrint = () => {
           <Button variant="outline" onClick={() => window.print()} disabled={!printBatch.length}><Printer className="mr-2 h-4 w-4" />Print</Button>
           <Button variant="outline" onClick={() => setMarkConfirmOpen(true)} disabled={!printBatch.length || marking}><Check className="mr-2 h-4 w-4" />Mark printed</Button>
         </div>
-        <div className="flex items-center gap-2"><Checkbox id="cut-line" checked={cutLine} onCheckedChange={(checked) => setCutLine(checked === true)} /><Label htmlFor="cut-line">Cut line at middle</Label></div>
+        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card px-3 py-2" aria-label="Card type">
+          <span className="text-sm font-medium">Card type:</span>
+          <Button size="sm" variant="outline" onClick={() => setTypeForSelected("full")}>Selected → Full card</Button>
+          <Button size="sm" variant="outline" onClick={() => setTypeForSelected("front")}>Selected → Front only</Button>
+          <span className="mx-1 h-5 w-px bg-border" aria-hidden="true" />
+          <Button size="sm" variant="ghost" onClick={() => setTypeForAllInList("full")}>Whole list → Full card</Button>
+          <Button size="sm" variant="ghost" onClick={() => setTypeForAllInList("front")}>Whole list → Front only</Button>
+          <span className="text-sm text-muted-foreground sm:ml-auto">Selected: {selectedIds.size - selectedFullCount} front only · {selectedFullCount} full card</span>
+        </div>
+        <div className="flex items-center gap-2"><Checkbox id="cut-line" checked={cutLine} onCheckedChange={(checked) => setCutLine(checked === true)} /><Label htmlFor="cut-line">Cut line at middle (front-only labels)</Label></div>
 
         <section className="overflow-hidden rounded-md border bg-card">
           <div className="max-h-[55vh] overflow-auto">
-            <table className="w-full min-w-[680px] text-sm"><thead className="sticky top-0 bg-muted"><tr className="border-b text-left"><th className="w-10 px-3 py-3" aria-label="Select item" /><th className="px-3 py-3">Code</th><th className="px-3 py-3">Particulars</th><th className="px-3 py-3">Price</th><th className="px-3 py-3">Revised</th><th className="px-3 py-3">Sticker status</th></tr></thead>
-              <tbody>{loading ? <tr><td colSpan={6} className="px-4 py-10 text-center text-muted-foreground">Loading items…</td></tr> : sortedFilteredItems.map((item) => {
+            <table className="w-full min-w-[800px] text-sm"><thead className="sticky top-0 bg-muted"><tr className="border-b text-left"><th className="w-10 px-3 py-3" aria-label="Select item" /><th className="px-3 py-3">Code</th><th className="px-3 py-3">Particulars</th><th className="px-3 py-3">Price</th><th className="px-3 py-3">Revised</th><th className="px-3 py-3">Sticker status</th><th className="px-3 py-3">Card</th></tr></thead>
+              <tbody>{loading ? <tr><td colSpan={7} className="px-4 py-10 text-center text-muted-foreground">Loading items…</td></tr> : sortedFilteredItems.map((item) => {
                 const pending = item.price_revised_at && (!item.rate_label_printed_at || Date.parse(item.rate_label_printed_at) < Date.parse(item.price_revised_at));
-                return <tr key={item.id} className="border-b last:border-0"><td className="px-3 py-2"><Checkbox aria-label={`Select ${item.item_code}`} checked={selectedIds.has(item.id)} onCheckedChange={(checked) => toggleItem(item.id, checked === true)} /></td><td className="whitespace-nowrap px-3 py-2 font-medium">{item.item_code}</td><td className="max-w-72 px-3 py-2"><div className="truncate" title={item.particulars || item.item_name}>{item.particulars || item.item_name}</div></td><td className="whitespace-nowrap px-3 py-2">{item.price === null ? "—" : `₹${item.price.toLocaleString("en-IN")}`}</td><td className="whitespace-nowrap px-3 py-2">{item.price_revised_at ? new Date(item.price_revised_at).toLocaleDateString("en-GB") : "—"}</td><td className="px-3 py-2 text-muted-foreground">{pending ? "Sticker pending" : item.price_revised_at ? "Printed" : "Not revised"}</td></tr>;
-              })}{!loading && filteredItems.length === 0 && <tr><td colSpan={6} className="px-4 py-10 text-center text-muted-foreground">No items in this list.</td></tr>}</tbody>
+                return <tr key={item.id} className="border-b last:border-0"><td className="px-3 py-2"><Checkbox aria-label={`Select ${item.item_code}`} checked={selectedIds.has(item.id)} onCheckedChange={(checked) => toggleItem(item.id, checked === true)} /></td><td className="whitespace-nowrap px-3 py-2 font-medium">{item.item_code}</td><td className="max-w-72 px-3 py-2"><div className="truncate" title={item.particulars || item.item_name}>{item.particulars || item.item_name}</div></td><td className="whitespace-nowrap px-3 py-2">{item.price === null ? "—" : `₹${item.price.toLocaleString("en-IN")}`}</td><td className="whitespace-nowrap px-3 py-2">{item.price_revised_at ? new Date(item.price_revised_at).toLocaleDateString("en-GB") : "—"}</td><td className="px-3 py-2 text-muted-foreground">{pending ? "Sticker pending" : item.price_revised_at ? "Printed" : "Not revised"}</td><td className="px-3 py-2"><Button size="sm" variant={fullCardIds.has(item.id) ? "default" : "outline"} className="w-28" aria-label={`Card type for ${item.item_code}`} onClick={() => toggleCardType(item.id)}>{fullCardIds.has(item.id) ? "Full card" : "Front only"}</Button></td></tr>;
+              })}{!loading && filteredItems.length === 0 && <tr><td colSpan={7} className="px-4 py-10 text-center text-muted-foreground">No items in this list.</td></tr>}</tbody>
             </table>
           </div>
           <div className="border-t px-4 py-3 text-sm text-muted-foreground">{sortedFilteredItems.length.toLocaleString()} items in this list</div>
         </section>
 
         {printBatch.length > 0 && <section className="space-y-3">
-          <div className="flex items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">Print preview</h2><p className="text-sm text-muted-foreground">{printBatch.length} products · {labels.length} labels</p></div></div>
-          <div className="space-y-3 overflow-x-auto pb-3">{labels.slice(0, 6).map((label, index) => <div key={`${label.left.id}-${label.right?.id || "blank"}-${index}`} className="rate-label-preview">
-            {renderHalf(label.left, "left")}{renderHalf(label.right, "right")}{cutLine && <span className="rate-label-cut" aria-hidden="true" />}
+          <div className="flex items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">Print preview</h2><p className="text-sm text-muted-foreground">{printBatch.length} products · {labelSummary.frontLabels} front labels + {labelSummary.fullCards} full cards = {labelSummary.total} prints</p></div></div>
+          <div className="space-y-3 overflow-x-auto pb-3">{previewLabels.map((label, index) => <div key={labelKey(label, index)} className="space-y-1">
+            <p className="text-xs font-medium text-muted-foreground">{label.kind === "pair" ? "Front only · 2 items" : "Full card · with barcode"}</p>
+            <div className="rate-label-preview">{renderLabel(label)}</div>
           </div>)}</div>
-          {labels.length > 6 && <p className="text-sm text-muted-foreground">Showing first 6 of {labels.length} labels</p>}
+          {labels.length > previewLabels.length && <p className="text-sm text-muted-foreground">Showing {previewLabels.length} of {labels.length} labels</p>}
         </section>}
       </main>
 
-      <div className="rate-print-layout" aria-hidden="true">{labels.map((label, index) => <div key={`${label.left.id}-${label.right?.id || "blank"}-${index}`} className="rate-print-label">
-        {renderHalf(label.left, "left")}{renderHalf(label.right, "right")}{cutLine && <span className="rate-label-cut" />}
-      </div>)}</div>
+      <div className="rate-print-layout" aria-hidden="true">{labels.map((label, index) => <div key={labelKey(label, index)} className="rate-print-label">{renderLabel(label)}</div>)}</div>
 
       <style>{`
         .rate-label-preview {
@@ -258,6 +315,9 @@ const RateStickerPrint = () => {
         .rate-label-price { left: 12mm; top: 12mm; font-size: 11pt; white-space: nowrap; }
         .rate-label-size { left: 38mm; top: 12mm; font-size: 11pt; white-space: nowrap; }
         .rate-label-cut { position: absolute; z-index: 2; left: 55mm; top: 0; height: 28mm; border-left: 0.2mm dashed black; }
+        .rate-label-barcode { position: absolute; left: 62mm; top: -1mm; width: 38mm; height: 16mm; display: flex; align-items: center; justify-content: center; }
+        .rate-label-barcode svg { max-width: 100%; max-height: 100%; shape-rendering: crispEdges; }
+        .rate-label-weight { position: absolute; left: 62mm; top: 13mm; width: 38mm; font-size: 11pt; font-weight: 400; text-align: center; color: black; }
         @media print {
           @page { size: 110mm 28mm; margin: 0; }
           html, body { margin: 0 !important; padding: 0 !important; background: white !important; }
@@ -275,6 +335,10 @@ const RateStickerPrint = () => {
           .rate-label-price { left: 12mm !important; top: 12mm !important; font-size: 11pt !important; }
           .rate-label-size { left: 38mm !important; top: 12mm !important; font-size: 11pt !important; }
           .rate-label-cut { left: 55mm !important; top: 0 !important; height: 28mm !important; }
+          .rate-label-barcode { left: 62mm !important; top: -1mm !important; width: 38mm !important; height: 16mm !important; }
+          .rate-label-barcode svg { max-width: 100% !important; max-height: 100% !important; shape-rendering: crispEdges !important; }
+          .rate-label-weight { left: 62mm !important; top: 13mm !important; width: 38mm !important; font-size: 11pt !important; text-align: center !important; }
+          * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
         }
       `}</style>
 
