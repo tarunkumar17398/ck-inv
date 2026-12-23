@@ -268,6 +268,16 @@ const RateRevision = () => {
     setSettings((current) => ({ ...current, [key]: value === "" ? 0 : Number(value) }));
   };
 
+  const setRowSelected = (id: string, selected: boolean) => {
+    setSelectedIds((current) => {
+      if (current.has(id) === selected) return current;
+      const updated = new Set(current);
+      if (selected) updated.add(id);
+      else updated.delete(id);
+      return updated;
+    });
+  };
+
   const commitManualPrice = (item: InventoryItem, draftValue: string) => {
     const manualValue = draftValue.replace(/\D/g, "");
     if (!manualValue) {
@@ -286,6 +296,8 @@ const RateRevision = () => {
         delete updated[item.id];
         return updated;
       });
+      // Clearing a typed price also unticks the row, so it isn't applied by accident.
+      setRowSelected(item.id, false);
       return;
     }
 
@@ -300,10 +312,13 @@ const RateRevision = () => {
         return updated;
       });
       setOverrideWarnings((current) => ({ ...current, [item.id]: warning }));
+      setRowSelected(item.id, false);
       return;
     }
 
     setCommittedManualPrices((current) => ({ ...current, [item.id]: manualValue }));
+    // A valid manual price ticks the row automatically, ready for "Apply prices".
+    setRowSelected(item.id, true);
     setOverrideWarnings((current) => {
       const updated = { ...current };
       delete updated[item.id];
