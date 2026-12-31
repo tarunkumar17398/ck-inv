@@ -13,6 +13,16 @@ import { formatPriceLabel, formatWeightLabel, formatSizeWithInches } from "@/lib
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
+import { checkPiecePrice, defaultHeightForIdol, heightFromName, normalizeHeight } from "@/lib/panchalohaPieces";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import bwipjs from "bwip-js";
 import type { RenderOptions } from "bwip-js";
 
@@ -52,6 +62,14 @@ const AddItem = () => {
   const [selectedSubcategory, setSelectedSubcategory] = useState("");
   const [newSubcategoryName, setNewSubcategoryName] = useState("");
   const [newSubcategoryPrice, setNewSubcategoryPrice] = useState("");
+  const [newSubcategoryHeight, setNewSubcategoryHeight] = useState("");
+  // Set when the typed price differs from the idol's price: waits for the user's choice
+  const [pendingPriceChange, setPendingPriceChange] = useState<{
+    oldPrice: number;
+    newPrice: number;
+    unsoldCount: number | null;
+    shouldPrint: boolean;
+  } | null>(null);
   const [showAddSubcategory, setShowAddSubcategory] = useState(false);
   const [subcategoryOpen, setSubcategoryOpen] = useState(false);
   const [quantity, setQuantity] = useState(1);
@@ -194,6 +212,15 @@ const AddItem = () => {
     }
 
     setSubcategories(data || []);
+    return (data || []) as Subcategory[];
+  };
+
+  // Picking an idol fills its name, price and height every time (never keeps the last idol's values)
+  const selectIdol = (idol: Subcategory) => {
+    setSelectedSubcategory(idol.id);
+    setItemName(idol.subcategory_name);
+    setCostPrice(idol.default_price != null ? idol.default_price.toString() : "");
+    setSize(defaultHeightForIdol(idol));
   };
 
   const handleAddSubcategory = async () => {
@@ -212,6 +239,7 @@ const AddItem = () => {
         category_id: selectedCategory,
         subcategory_name: newSubcategoryName.trim(),
         default_price: newSubcategoryPrice ? parseFloat(newSubcategoryPrice) : null,
+        height: normalizeHeight(newSubcategoryHeight) || heightFromName(newSubcategoryName) || null,
       })
       .select()
       .single();
@@ -232,9 +260,10 @@ const AddItem = () => {
 
     setNewSubcategoryName("");
     setNewSubcategoryPrice("");
+    setNewSubcategoryHeight("");
     setShowAddSubcategory(false);
-    loadSubcategories(selectedCategory);
-    setSelectedSubcategory(data.id);
+    await loadSubcategories(selectedCategory);
+    selectIdol(data as Subcategory);
   };
 
   const handleWeightChange = (value: string) => {
@@ -505,10 +534,65 @@ const AddItem = () => {
         return;
       }
 
-      // For Panchaloha Idols, create pieces (supports bulk quantity)
+      // If the price differs from the idol's price, ask first (handled by the dialog)
+      const idol = subcategories.find((s) => s.id === selectedSubcategory);
+      const priceCheck = checkPiecePrice(idol?.default_price ?? null, costPrice);
+      if (priceCheck.kind === "differs") {
+        const { count } = await supabase
+          .from("item_pieces")
+          .select("id", { count: "exact", head: true })
+          .eq("subcategory_id", selectedSubcategory)
+          .eq("status", "available");
+        setPendingPriceChange({
+          oldPrice: priceCheck.oldPrice,
+          newPrice: priceCheck.newPrice,
+          unsoldCount: count ?? null,
+          shouldPrint,
+        });
+        return;
+      }
+
+      // Idol had no price yet → this price becomes the idol's price
+      await addPanchalohaPieces(shouldPrint, priceCheck.kind === "fillBlank");
+      return;
+    }
+
+    await addRegularItem(shouldPrint, missingFields);
+  };
+
+  // updateAllUnsold: also set this price on the idol and on all its unsold pieces
+  const addPanchalohaPieces = async (shouldPrint: boolean, updateAllUnsold: boolean) => {
       setLoading(true);
       try {
         const pieceCodes: string[] = [];
+        const idol = subcategories.find((s) => s.id === selectedSubcategory);
+        const height = normalizeHeight(size);
+        const newPrice = costPrice ? parseFloat(costPrice) : null;
+
+        if (updateAllUnsold && newPrice != null) {
+          const { error: idolPriceError } = await supabase
+            .from("subcategories")
+            .update({ default_price: newPrice })
+            .eq("id", selectedSubcategory);
+          if (idolPriceError) throw idolPriceError;
+
+          // Sold pieces keep their price
+          const { error: piecesPriceError } = await supabase
+            .from("item_pieces")
+            .update({ cost_price: newPrice })
+            .eq("subcategory_id", selectedSubcategory)
+            .eq("status", "available");
+          if (piecesPriceError) throw piecesPriceError;
+        }
+
+        // Idol had no height yet → save the one typed, so it fills in next time
+        if (height && idol && !idol.height) {
+          const { error: heightError } = await supabase
+            .from("subcategories")
+            .update({ height })
+            .eq("id", selectedSubcategory);
+          if (heightError) throw heightError;
+        }
 
         // Loop through quantity and create each piece
         for (let i = 0; i < quantity; i++) {
@@ -525,8 +609,8 @@ const AddItem = () => {
             subcategory_id: selectedSubcategory,
             piece_code: pieceCode,
             status: "available",
-            cost_price: costPrice ? parseFloat(costPrice) : null,
-            notes: `${itemName}${size ? ` - Size: ${size}` : ""}${weight ? ` - Weight: ${weight}g` : ""}`,
+            cost_price: newPrice,
+            notes: `${itemName}${height ? ` - Size: ${height}` : ""}${weight ? ` - Weight: ${weight}g` : ""}`,
           });
 
           if (insertError) throw insertError;
@@ -543,7 +627,7 @@ const AddItem = () => {
         // Print barcode if requested (only for single piece) - await to ensure print completes before regenerating code
         if (shouldPrint && quantity === 1) {
           const subcategoryName = subcategories.find(s => s.id === selectedSubcategory)?.subcategory_name || '';
-          await printBarcode(pieceCodes[0], subcategoryName, costPrice, weight, size);
+          await printBarcode(pieceCodes[0], subcategoryName, costPrice, weight, height);
         }
 
         // Clear form and stay on page for adding next item
@@ -556,6 +640,8 @@ const AddItem = () => {
         
         // Regenerate item code preview for next item
         await regenerateItemCode(selectedCategory);
+        // Refresh idols so the next piece sees the updated price and height
+        await loadSubcategories(selectedCategory);
       } catch (error: any) {
         toast({
           title: "Error adding piece",
@@ -565,9 +651,9 @@ const AddItem = () => {
       } finally {
         setLoading(false);
       }
-      return;
-    }
+  };
 
+  const addRegularItem = async (shouldPrint: boolean, missingFields: string[]) => {
     // For regular items - also require cost price and selling price
     if (!costPrice.trim()) missingFields.push("Cost Price");
     if (!price.trim()) missingFields.push("Selling Price");
@@ -742,14 +828,7 @@ const AddItem = () => {
                                   key={subcategory.id}
                                   value={subcategory.subcategory_name}
                                   onSelect={() => {
-                                    setSelectedSubcategory(subcategory.id);
-                                    setItemName(subcategory.subcategory_name);
-                                    if (subcategory.default_price) {
-                                      setCostPrice(subcategory.default_price.toString());
-                                    }
-                                    if (subcategory.height) {
-                                      setSize(subcategory.height);
-                                    }
+                                    selectIdol(subcategory);
                                     setSubcategoryOpen(false);
                                   }}
                                 >
@@ -783,8 +862,19 @@ const AddItem = () => {
                             <Input
                               value={newSubcategoryName}
                               onChange={(e) => setNewSubcategoryName(e.target.value)}
-                              placeholder="e.g., Nataraja, Lakshmi"
+                              placeholder="e.g., Nataraja - 6 inch"
                             />
+                          </div>
+                          <div>
+                            <Label>Height</Label>
+                            <Input
+                              value={newSubcategoryHeight}
+                              onChange={(e) => setNewSubcategoryHeight(e.target.value)}
+                              placeholder={heightFromName(newSubcategoryName) || 'e.g., 6"'}
+                            />
+                            <p className="text-xs text-muted-foreground mt-1">
+                              Leave blank to take it from the name
+                            </p>
                           </div>
                           <div>
                             <Label>Price (₹)</Label>
@@ -850,7 +940,10 @@ const AddItem = () => {
                   <Input
                     value={size}
                     onChange={(e) => setSize(e.target.value)}
-                    placeholder="e.g., 10cm"
+                    onBlur={() => {
+                      if (selectedCategoryName === "Panchaloha Idols") setSize(normalizeHeight(size));
+                    }}
+                    placeholder={selectedCategoryName === "Panchaloha Idols" ? 'e.g., 6"' : "e.g., 10cm"}
                   />
                 </div>
                 <div>
@@ -951,6 +1044,50 @@ const AddItem = () => {
           </CardContent>
         </Card>
       </main>
+
+      <AlertDialog
+        open={pendingPriceChange !== null}
+        onOpenChange={(open) => { if (!open) setPendingPriceChange(null); }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Price is different</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-1">
+                <p>Current price: <strong>₹{pendingPriceChange?.oldPrice}</strong></p>
+                <p>New piece price: <strong>₹{pendingPriceChange?.newPrice}</strong></p>
+                <p className="pt-2">
+                  Update the idol and its
+                  {pendingPriceChange?.unsoldCount != null ? ` ${pendingPriceChange.unsoldCount}` : ""} unsold
+                  pieces to ₹{pendingPriceChange?.newPrice}? Sold pieces never change.
+                </p>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="gap-2 sm:gap-0">
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <Button
+              variant="outline"
+              onClick={() => {
+                const pending = pendingPriceChange;
+                setPendingPriceChange(null);
+                if (pending) addPanchalohaPieces(pending.shouldPrint, false);
+              }}
+            >
+              Only this new piece
+            </Button>
+            <Button
+              onClick={() => {
+                const pending = pendingPriceChange;
+                setPendingPriceChange(null);
+                if (pending) addPanchalohaPieces(pending.shouldPrint, true);
+              }}
+            >
+              Update all unsold pieces
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 };
